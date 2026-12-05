@@ -1,0 +1,95 @@
+"""Monta un clip animado al inicio y conserva el resto del video fuente.
+
+Requiere ffmpeg y ffprobe en PATH. No genera animación IA; concatena un clip
+animado existente con el tramo restante del video original y conserva el audio
+completo del original.
+"""
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+
+def duration(path: Path) -> float:
+    cmd = [
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "json", str(path),
+    ]
+    result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    return float(json.loads(result.stdout)["format"]["duration"])
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Pone un fragmento animado al inicio de la llamada y concatena "
+            "el resto del original; mantiene íntegro el audio original."
+        )
+    )
+    parser.add_argument("original", type=Path, help="Video original con la conversación completa")
+    parser.add_argument("animado", type=Path, help="Clip animado que ocupará el inicio")
+    parser.add_argument("salida", type=Path, help="Archivo MP4 de salida")
+    parser.add_argument(
+        "--segundos", type=float, default=None,
+        help="Duración del tramo animado a usar (por defecto, toda la duración del clip animado)",
+    )
+    args = parser.parse_args()
+
+    for tool in ("ffmpeg", "ffprobe"):
+        if not shutil.which(tool):
+            print(f"Error: no encuentro {tool}. Instala FFmpeg y vuelve a intentarlo.", file=sys.stderr)
+            return 2
+    for p in (args.original, args.animado):
+        if not p.is_file():
+            print(f"Error: no existe el archivo: {p}", file=sys.stderr)
+            return 2
+
+    src_dur = duration(args.original)
+    anim_dur = duration(args.animado)
+    segment = args.segundos if args.segundos is not None else anim_dur
+    if segment <= 0 or segment > anim_dur:
+        print(f"Error: --segundos debe ser mayor que cero y no superar {anim_dur:.3f}s.", file=sys.stderr)
+        return 2
+    if segment >= src_dur:
+        print("Error: el tramo animado debe ser más corto que el video original.", file=sys.stderr)
+        return 2
+    if args.salida.resolve() in (args.original.resolve(), args.animado.resolve()):
+        print("Error: la salida debe ser un archivo distinto de las entradas.", file=sys.stderr)
+        return 2
+
+    args.salida.parent.mkdir(parents=True, exist_ok=True)
+    # Center-crop the generated clip to 16:9, normalize both segments to 720p/25fps,
+    # then concatenate. The original full-length audio remains continuous underneath.
+    filt = (
+        f"[1:v]trim=start=0:duration={segment:.6f},setpts=PTS-STARTPTS,"
+        "crop=iw:iw*9/16:0:(ih-iw*9/16)/2,scale=1280:720,fps=25,setsar=1[v0];"
+        f"[0:v]trim=start={segment:.6f},setpts=PTS-STARTPTS,"
+        "scale=1280:720,fps=25,setsar=1[v1];"
+        "[v0][v1]concat=n=2:v=1:a=0[v]"
+    )
+    cmd = [
+        "ffmpeg", "-y", "-i", str(args.original), "-i", str(args.animado),
+        "-filter_complex", filt,
+        "-map", "[v]", "-map", "0:a:0?",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "20",
+        "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
+        str(args.salida),
+    ]
+    print(f"Video original: {src_dur:.2f}s; tramo animado: {segment:.2f}s")
+    print("Nota: solo el tramo inicial usa el clip animado; el resto conserva la imagen original.")
+    try:
+        subprocess.run(cmd, check=True)
+    except subprocess.CalledProcessError as exc:
+        print(f"FFmpeg terminó con error ({exc.returncode}).", file=sys.stderr)
+        return exc.returncode
+
+    out_dur = duration(args.salida)
+    print(f"Listo: {args.salida} ({out_dur:.2f}s)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
